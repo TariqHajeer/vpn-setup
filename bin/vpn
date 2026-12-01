@@ -242,17 +242,24 @@ def import_vpn(v, taken):
 
 def configure(v, dry_run=False):
     """Make a VPN's NetworkManager settings match its type. Returns what had to change."""
-    if v.kind == "internet":
-        # All DNS goes through this VPN while it's up.
-        want = {"ipv4.dns-search": "~.", "ipv4.dns-priority": "-50",
-                "ipv6.dns-search": "~.", "ipv6.dns-priority": "-50"}
-    else:
-        # Only its own addresses go through it: never take over DNS.
-        want = {"ipv4.dns": "", "ipv4.dns-search": "", "ipv6.dns": "", "ipv6.dns-search": "",
-                "connection.autoconnect": "yes" if v.autostart else "no"}
+    # A config without an IPv6 address is imported with IPv6 disabled, and NetworkManager
+    # then refuses any ipv6.* DNS or routing setting. Configure only what the VPN has.
+    families = ["ipv4"]
+    if nm_get(v.name, "ipv6.method") not in ("disabled", "ignore"):
+        families.append("ipv6")
+    want = {}
+    for family in families:
+        if v.kind == "internet":
+            # All DNS goes through this VPN while it's up.
+            want.update({f"{family}.dns-search": "~.", f"{family}.dns-priority": "-50"})
+        else:
+            # Only its own addresses go through it: never take over DNS.
+            want.update({f"{family}.dns": "", f"{family}.dns-search": ""})
+    if v.kind == "company":
+        want["connection.autoconnect"] = "yes" if v.autostart else "no"
     changes = [k for k, value in want.items() if nm_get(v.name, k) != value]
     # Internet VPNs carry the game-bypass routing rule; company VPNs don't need it.
-    for family in ("ipv4", "ipv6"):
+    for family in families:
         key = f"{family}.routing-rules"
         if (BYPASS_MARK in nm_get(v.name, key)) != (v.kind == "internet"):
             want[key] = BYPASS_RULE if v.kind == "internet" else ""
