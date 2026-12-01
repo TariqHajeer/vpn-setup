@@ -271,6 +271,8 @@ Switch back any time with `vpn use "Dubai VPN"`. The game bypass and kill switch
 
 A VPN from another provider works the same way. Its DNS server is read from its own config. The name you choose can be anything, with spaces too. In commands, put it in quotes.
 
+Some configs come without an IPv6 address (the `Address =` line has only `10.2.0.2/32`). They work, IPv4 only; see 11.14 for what that means on networks that do have IPv6.
+
 ### 6.2 Switch VPN, or go without one
 
 ```bash
@@ -554,6 +556,17 @@ The cause: `systemctl reload systemd-resolved` re-reads the config and adds new 
 
 ### 11.13 The helper is behind the kill switch
 Claude Code and claude.ai are on the VPN-only list. When the VPN is down, the AI assistant that helped build this can't be reached. Hence this offline manual, and `vpn killswitch off` as the way out.
+
+### 11.14 A config without IPv6
+A second Proton config (Germany) came without an IPv6 address, unlike the first (Dubai). NetworkManager imports such a config with IPv6 **disabled** and then refuses any IPv6 DNS or routing setting on it. `vpn apply` failed with `ipv6.dns-search: this property is not allowed for 'method=disabled'`.
+
+**Fix:** `vpn apply` now configures only the IP versions a VPN actually has.
+
+**The trade-off of an IPv4-only VPN:** IPv6 traffic isn't carried by the tunnel.
+- On a network without IPv6 (like the home Wi-Fi here) nothing changes: there is no IPv6 to leak.
+- On a network *with* IPv6, IPv6 connections would go around such a VPN.
+
+If you use it on networks like that, download the config again in Proton's WireGuard page and check that its `Address =` line has an IPv6 address too. Then replace it as in 6.4.
 
 ---
 
