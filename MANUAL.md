@@ -6,7 +6,7 @@ This manual covers how this laptop handles its VPNs: what it does, how it works,
 
 > Keep this manual **offline**. The kill switch blocks claude.ai and Claude Code while no VPN is up, so when the VPN breaks you can't ask Claude for help. This file is your help.
 
-Last updated: 2026-11-26
+Last updated: 2026-12-17
 
 ---
 
@@ -85,10 +85,13 @@ The names used throughout this manual and in the example files. Your own setup i
 
 ```bash
 vpn                          # same as `vpn status`: which VPNs are up, kill switch on/off
-vpn use "Dubai VPN"          # switch to an internet VPN (it also becomes the one that starts at boot)
+vpn use "Dubai VPN"          # make it the main VPN: it comes up and starts at boot (`vpn main` is the same)
 vpn off                      # no internet VPN: plain internet, now and after a reboot
 vpn killswitch off           # emergency: VPN-only sites/apps work without a VPN (stays off until…)
 vpn killswitch on            # …you turn it back on
+vpn add "USA VPN" ~/Downloads/US-FREE-12.conf    # add a VPN (off until you `vpn use` it)
+vpn replace "USA VPN" ~/Downloads/new.conf       # new WireGuard file for an existing VPN
+vpn remove "USA VPN"         # remove it everywhere: GNOME menu, settings, its file
 vpn apply                    # apply your edits to /etc/vpn/vpns, vpn-only or bypass
 vpn apply --dry-run          # show what `vpn apply` would do, change nothing
 vpn help                     # list of commands
@@ -97,6 +100,7 @@ novpn <command>              # run something outside the VPN, e.g.  novpn curl h
 vpnonly <command>            # run something that may only use a VPN (not for Flatpak apps, see 11.7)
 ```
 
+- **The main VPN** is the internet VPN that's up and starts at boot; `vpn status` marks it. There is only one at a time. The kill switch, the bypass list and `novpn` are not tied to a particular VPN: they work the same whichever internet VPN is the main one. A company VPN alone doesn't unblock VPN-only sites: their DNS only goes to an internet VPN.
 - `vpn` asks for your sudo password when it needs it. `vpn status` doesn't.
 - The GNOME Quick Settings toggles (top-right menu → VPN) do the same as `vpn use` / `vpn off` for the moment. Only `vpn use` changes which VPN starts at boot.
 - Check your public IP: `curl https://ifconfig.me` (with the VPN) and `novpn curl https://ifconfig.me` (without it).
@@ -253,19 +257,15 @@ Everything works like a normal machine. It stays like that, even across reboots,
    1. Sign in at account.protonvpn.com and open **Downloads** → **WireGuard configuration**.
    2. Pick a device name, platform **GNU/Linux**, and a server (e.g. *US#12* or *DE#5*).
    3. Click **Create**, then download the `.conf` file.
-2. **Store it safely.** It contains a private key:
+2. **Add it:**
    ```bash
-   sudo install -m 600 ~/Downloads/US-FREE-12.conf /etc/wireguard/US-FREE-12.conf
-   rm ~/Downloads/US-FREE-12.conf
+   vpn add "USA VPN" ~/Downloads/US-FREE-12.conf
    ```
-3. **Add it to `/etc/vpn/vpns`** (`sudo nano /etc/vpn/vpns`):
-   ```ini
-   [USA VPN]
-   file = /etc/wireguard/US-FREE-12.conf
-   type = internet
-   ```
-4. **Apply:** run `vpn apply`. It imports the VPN (switched off) and adds it to the kill switch's list of VPNs. You should see `+ USA VPN: imported from …`.
-5. **Use it:** run `vpn use "USA VPN"`. Dubai VPN goes off, USA VPN comes on, and USA VPN now starts at boot. The top bar shows `USA VPN · Work VPN`.
+   This stores the file as `/etc/wireguard/usa-vpn.conf` (readable only by root), adds `[USA VPN]` to `/etc/vpn/vpns` as an internet VPN, and runs `vpn apply`, which imports it into NetworkManager (switched off) and adds it to the kill switch's list of VPNs. It now shows in the GNOME menu. For a company VPN add `--company`.
+3. **Delete the download.** It contains the private key: `rm ~/Downloads/US-FREE-12.conf`.
+4. **Make it the main VPN:** run `vpn use "USA VPN"`. Dubai VPN goes off, USA VPN comes on, and USA VPN now starts at boot. The top bar shows `USA VPN · Work VPN`.
+
+By hand instead: `sudo install -m 600` the file into `/etc/wireguard/`, add a section to `/etc/vpn/vpns` (`file =` and `type =`, as in the examples there), then `vpn apply`.
 
 Switch back any time with `vpn use "Dubai VPN"`. The game bypass and kill switch work the same with any internet VPN in the list.
 
@@ -285,21 +285,28 @@ With no internet VPN up and the kill switch **on**, VPN-only sites and apps are 
 
 ### 6.3 Remove a VPN
 
-1. Delete its section from `/etc/vpn/vpns`.
-2. Remove the connection: `nmcli connection delete "USA VPN"`.
-3. Run `vpn apply`.
-4. Optional: delete its file from `/etc/wireguard/`, and revoke the config in your VPN provider's dashboard.
+```bash
+vpn remove "USA VPN"
+```
 
-If you only do step 1, `vpn apply` warns that the connection is still in NetworkManager but no longer counts as a VPN.
+This removes it from NetworkManager (so from the GNOME menu), deletes its section in `/etc/vpn/vpns` and its file in `/etc/wireguard/` (add `--keep-file` to keep that), and rebuilds the firewall rules. It also works for a WireGuard connection that's in NetworkManager but not in `/etc/vpn/vpns`.
 
-### 6.4 Replace a VPN's config (new keys, expired config)
+Then **revoke the config** in your VPN provider's dashboard: until then anyone with a copy of the file can use it.
+
+If you remove the main VPN while the kill switch is on, VPN-only sites are blocked until you `vpn use` another one. Switch first.
+
+**Why the GNOME menu still shows a VPN whose file is gone:** GNOME lists NetworkManager's connections, and NetworkManager keeps its own copy of each config in `/etc/NetworkManager/system-connections/` (5.1). Deleting the file in `/etc/wireguard/` changes nothing in the menu. `vpn remove` deletes both.
+
+### 6.4 Replace a VPN's config (new keys, another server, expired config)
 
 ```bash
-nmcli connection delete "Dubai VPN"
-sudo install -m 600 ~/Downloads/new.conf /etc/wireguard/proton-ae-21.conf   # or point file = at the new file
-vpn apply                    # re-imports it
-vpn use "Dubai VPN"
+vpn replace "Germany VPN" ~/Downloads/new.conf
+rm ~/Downloads/new.conf
 ```
+
+It keeps the name and type, stores the new file as `/etc/wireguard/germany-vpn.conf`, renames the old one to `<old file>.old`, deletes NetworkManager's old copy and imports the new one. If it was the main VPN, it's the main VPN again afterwards. VPN-only sites are blocked for those few seconds while the kill switch is on.
+
+Once it works: `sudo rm` the `.old` file it names, and revoke the old config at your provider. Changed your mind? `vpn replace "Germany VPN"` with the `.old` file brings it back.
 
 ### 6.5 Add or remove a site or app on the VPN-only list
 

@@ -15,6 +15,7 @@ import configparser
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ GEN_DIR = os.path.join(ETC, "generated")
 GEN_RULES = os.path.join(GEN_DIR, "rules.nft")
 GEN_DNSMASQ = os.path.join(GEN_DIR, "dnsmasq.conf")
 RESOLVED_DROPIN = "/etc/systemd/resolved.conf.d/vpn.conf"
+WIREGUARD_DIR = "/etc/wireguard"
 
 TABLE = "inet vpnsplit"           # the nftables table (see /etc/vpn/firewall.nft)
 DNSMASQ_ADDR = "127.0.0.2"        # where vpn-dns.service listens
@@ -133,6 +135,72 @@ def find_vpn(vpns, name):
         return matches[0]
     known = ", ".join(f'"{v.name}"' for v in vpns) or "none"
     die(f'there is no VPN called "{name}" in {VPNS_FILE} (known: {known})')
+
+
+def check_vpn_name(name):
+    """A name usable as a [section] in the vpns file and as a NetworkManager connection."""
+    if (name != name.strip() or not name or len(name) > 64 or name.upper() == "DEFAULT"
+            or re.search(r"[\[\]#;\n\r\t]", name)):
+        die(f'"{name}" can\'t be a VPN name: use letters, digits and spaces, e.g. "USA VPN"')
+
+
+def read_vpns_lines():
+    with open(VPNS_FILE) as f:
+        return f.read().splitlines()
+
+
+def write_vpns_lines(lines):
+    """Replace the vpns file in one step, so it's never left half-written."""
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    write(VPNS_FILE + ".tmp", text)
+    os.chmod(VPNS_FILE + ".tmp", 0o644)
+    os.replace(VPNS_FILE + ".tmp", VPNS_FILE)
+
+
+def section_span(lines, name):
+    """(start, end) of [name] in the vpns file's lines: its header and its settings. The
+    comments and blank lines after its last setting belong to whatever comes next."""
+    start = None
+    for i, line in enumerate(lines):
+        if line.strip() == f"[{name}]":
+            start = end = i
+            for j in range(i + 1, len(lines)):
+                s = lines[j].strip()
+                if s.startswith("["):
+                    break
+                if s and not s.startswith(("#", ";")):
+                    end = j
+            return start, end + 1
+    return None
+
+
+def wireguard_file_for(name):
+    """Where `vpn add` stores a VPN's WireGuard file, e.g. "USA VPN" → usa-vpn.conf."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "vpn"
+    return os.path.join(WIREGUARD_DIR, f"{slug}.conf")
+
+
+def read_wireguard_file(path):
+    try:
+        with open(path) as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        die(f"can't read {path} ({getattr(e, 'strerror', None) or e})")
+    if not all(s in text for s in ("[Interface]", "[Peer]", "PrivateKey")):
+        die(f"{path} is not a WireGuard config (it needs [Interface] with a PrivateKey, and [Peer])")
+    return text
+
+
+def install_wireguard_file(text, dest):
+    """Write a WireGuard file readable only by root. Written in place rather than moved
+    here, so it gets this folder's SELinux label (MANUAL 11.2)."""
+    os.makedirs(WIREGUARD_DIR, mode=0o700, exist_ok=True)
+    tmp = dest + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+    os.replace(tmp, dest)
 
 
 def load_list(path):
@@ -487,7 +555,7 @@ def cmd_apply(args):
     for name in nm:
         if name not in {v.name for v in vpns}:
             warn(f'"{name}" is in NetworkManager but not in {VPNS_FILE}, so it doesn\'t count as a VPN. '
-                 f'Add it there, or remove it with: nmcli connection delete "{name}"')
+                 f'Add it there, or remove it with: vpn remove "{name}"')
     refresh(vpns, dry_run=args.dry_run)
 
 
@@ -530,6 +598,140 @@ def cmd_off(args):
               '`vpn use "<name>"` or `vpn killswitch off`.')
 
 
+def cmd_add(args):
+    """Store a WireGuard file, list it in the vpns file and import it into NetworkManager."""
+    become_root()
+    name, kind = args.name, ("company" if args.company else "internet")
+    check_vpn_name(name)
+    vpns = load_vpns()
+    for v in vpns:
+        if v.name.lower() == name.lower():
+            die(f'there is already a VPN called "{v.name}". To give it a new WireGuard file: '
+                f'vpn replace "{v.name}" <file>')
+    for n in nm_wireguard():
+        if n.lower() == name.lower():
+            die(f'NetworkManager already has a WireGuard connection called "{n}" that isn\'t in '
+                f'{VPNS_FILE}. Pick another name, or remove that one first: vpn remove "{n}"')
+    text = read_wireguard_file(args.file)
+    dest = wireguard_file_for(name)
+    if os.path.exists(dest):
+        die(f"{dest} already exists. Pick another name.")
+
+    install_wireguard_file(text, dest)
+    lines = read_vpns_lines()
+    spans = [section_span(lines, v.name) for v in vpns]
+    at = max((s[1] for s in spans if s), default=len(lines))   # after the last VPN, before comments
+    section = ["", f"[{name}]", f"file = {dest}", f"type = {kind}"]
+    if at < len(lines) and lines[at].strip():
+        section.append("")
+    lines[at:at] = section
+    write_vpns_lines(lines)
+    print(f"Stored {args.file} as {dest} and added [{name}] to {VPNS_FILE}.\n")
+
+    cmd_apply(argparse.Namespace(dry_run=False))
+    print(f"\n{os.path.abspath(args.file)} still holds the private key. Once it works, delete it:\n"
+          f"  rm {shlex.quote(os.path.abspath(args.file))}")
+    if kind == "internet":
+        print(f'Make it the main VPN (the one that is up, and starts at boot): vpn use "{name}"')
+
+
+def cmd_replace(args):
+    """Give a VPN a new WireGuard file (new keys, another server), keeping its name and type."""
+    become_root()
+    vpns = load_vpns()
+    v = find_vpn(vpns, args.name)
+    text = read_wireguard_file(args.file)
+    dest = wireguard_file_for(v.name)
+    if any(o.file == dest for o in vpns if o is not v):
+        die(f"{dest} belongs to another VPN in {VPNS_FILE}")
+    lines = read_vpns_lines()
+    span = section_span(lines, v.name)
+    if not span:
+        die(f'can\'t find the line "[{v.name}]" in {VPNS_FILE}; fix its spelling there first')
+    start, end = span
+    nm = nm_wireguard()
+    was_up = nm.get(v.name, False)
+    was_main = (v.kind == "internet" and v.name in nm
+                and nm_get(v.name, "connection.autoconnect") == "yes")
+
+    # NetworkManager keeps its own copy of the old config, so the connection must go
+    # before the new file can be imported (MANUAL 5.1).
+    if v.name in nm:
+        run(["nmcli", "connection", "delete", "id", v.name])
+    backup = None
+    if v.file and os.path.exists(v.file):
+        backup = v.file + ".old"
+        os.replace(v.file, backup)
+    install_wireguard_file(text, dest)
+    for i in range(start + 1, end):
+        if re.match(r"\s*file\s*[=:]", lines[i]):
+            lines[i] = f"file = {dest}"
+            break
+    else:
+        lines.insert(start + 1, f"file = {dest}")
+    write_vpns_lines(lines)
+    print(f"{v.name}: new WireGuard file stored as {dest}.\n")
+
+    cmd_apply(argparse.Namespace(dry_run=False))
+    if was_main:
+        cmd_use(argparse.Namespace(name=v.name))
+    elif was_up:
+        run(["nmcli", "connection", "up", "id", v.name], check=False)
+
+    print(f"\nCheck it works (`vpn`, and a site or two). Then:")
+    if backup:
+        print(f"  sudo rm {shlex.quote(backup)}          # the old config, kept in case you need it back")
+    print(f"  rm {shlex.quote(os.path.abspath(args.file))}      # the download; it holds the private key")
+    print("  and revoke the old config in your VPN provider's dashboard.")
+
+
+def cmd_remove(args):
+    """Remove a VPN everywhere: NetworkManager (so the GNOME menu), the vpns file, its file."""
+    become_root()
+    vpns = load_vpns()
+    nm = nm_wireguard()
+    v = next((x for x in vpns if x.name == args.name), None) or \
+        next((x for x in vpns if x.name.lower() == args.name.lower()), None)
+    name = v.name if v else next((n for n in nm if n.lower() == args.name.lower()), None)
+    if name is None:
+        known = ", ".join(f'"{n}"' for n in sorted({x.name for x in vpns} | set(nm))) or "none"
+        die(f'there is no VPN called "{args.name}" (known: {known})')
+    was_up = nm.get(name, False)
+
+    if name in nm:
+        run(["nmcli", "connection", "delete", "id", name])
+        print(f"  - {name}: removed from NetworkManager and the GNOME menu")
+    if v:
+        lines = read_vpns_lines()
+        span = section_span(lines, v.name)
+        if span:
+            start, end = span
+            del lines[start:end]
+            # Don't leave two blank lines where the section was.
+            if 0 < start <= len(lines) and not lines[start - 1].strip() and \
+                    (start == len(lines) or not lines[start].strip()):
+                del lines[start - 1]
+            write_vpns_lines(lines)
+            print(f"  - {v.name}: removed from {VPNS_FILE}")
+        in_use = {x.file for x in vpns if x is not v}
+        for path in ((v.file, v.file + ".old") if v.file else ()):
+            if path in in_use or not os.path.exists(path):
+                continue
+            if args.keep_file or os.path.dirname(os.path.realpath(path)) != WIREGUARD_DIR:
+                print(f"  ! kept {path}; it still holds the private key")
+                continue
+            os.remove(path)
+            print(f"  - deleted {path}")
+
+    print()
+    refresh(load_vpns())
+    print("\nRevoke this config in your VPN provider's dashboard too: until then its key still works.")
+    if was_up and (v is None or v.kind == "internet"):
+        print("No internet VPN is up now: plain internet. "
+              + ("The kill switch is ON, so VPN-only sites are blocked until you run\n"
+                 '`vpn use "<name>"` or `vpn killswitch off`.' if killswitch_on() else ""))
+
+
 def cmd_killswitch(args):
     if args.state == "status":
         print("Kill switch is " + ("ON" if killswitch_on() else "OFF"))
@@ -552,7 +754,9 @@ def cmd_status(args):
     def line(v):
         if v.name not in nm:
             return f"  ○ {v.name:<16} not imported yet (run: vpn apply)"
-        boot = ", starts at boot" if nm_get(v.name, "connection.autoconnect") == "yes" else ""
+        boot = ""
+        if nm_get(v.name, "connection.autoconnect") == "yes":
+            boot = ", main VPN (starts at boot)" if v.kind == "internet" else ", starts at boot"
         return f"  {'●' if nm[v.name] else '○'} {v.name:<16} {'UP' if nm[v.name] else 'off'}{boot}"
 
     internet = [v for v in vpns if v.kind == "internet"]
@@ -587,9 +791,21 @@ def main():
         epilog=f"Settings: {VPNS_FILE}, {VPN_ONLY_FILE}, {BYPASS_FILE}. Manual: {MANUAL}")
     sub = parser.add_subparsers(dest="command", metavar="command")
     sub.add_parser("status", help="show the VPNs and the kill switch (the default)")
-    use = sub.add_parser("use", help="switch to an internet VPN; it also becomes the one that starts at boot")
+    use = sub.add_parser("use", aliases=["main"],
+                         help="make an internet VPN the main one: it's up, and it starts at boot")
     use.add_argument("name", help='the VPN\'s name in /etc/vpn/vpns, e.g. "USA VPN"')
     sub.add_parser("off", help="turn the internet VPN off (plain internet, also after a reboot)")
+    add = sub.add_parser("add", help="add a VPN from a WireGuard file (it starts off)")
+    add.add_argument("name", help='the name to show everywhere, e.g. "USA VPN"')
+    add.add_argument("file", help="the WireGuard .conf file, e.g. ~/Downloads/US-FREE-12.conf")
+    add.add_argument("--company", action="store_true",
+                     help="a company VPN: only its own servers go through it (default: internet VPN)")
+    rep = sub.add_parser("replace", help="give a VPN a new WireGuard file, keeping its name and type")
+    rep.add_argument("name", help="the VPN's name")
+    rep.add_argument("file", help="the new WireGuard .conf file")
+    rem = sub.add_parser("remove", help="remove a VPN: NetworkManager, GNOME menu, settings and its file")
+    rem.add_argument("name", help="the VPN's name")
+    rem.add_argument("--keep-file", action="store_true", help="don't delete its file in /etc/wireguard")
     ks = sub.add_parser("killswitch", help="turn the kill switch on or off")
     ks.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     apply = sub.add_parser("apply", help="apply your changes to the files in /etc/vpn")
@@ -597,7 +813,8 @@ def main():
     sub.add_parser("help", help="show this help")
     args = parser.parse_args()
 
-    commands = {"status": cmd_status, "use": cmd_use, "off": cmd_off,
+    commands = {"status": cmd_status, "use": cmd_use, "main": cmd_use, "off": cmd_off,
+                "add": cmd_add, "replace": cmd_replace, "remove": cmd_remove,
                 "killswitch": cmd_killswitch, "apply": cmd_apply}
     if args.command == "help":
         parser.print_help()
