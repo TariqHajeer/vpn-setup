@@ -91,6 +91,7 @@ vpn killswitch off           # emergency: VPN-only sites/apps work without a VPN
 vpn killswitch on            # …you turn it back on
 vpn add "USA VPN" ~/Downloads/US-FREE-12.conf    # add a VPN (off until you `vpn use` it)
 vpn replace "USA VPN" ~/Downloads/new.conf       # new WireGuard file for an existing VPN
+vpn rename "USA VPN" "US VPN" # rename it everywhere: GNOME menu, top bar, settings
 vpn remove "USA VPN"         # remove it everywhere: GNOME menu, settings, its file
 vpn apply                    # apply your edits to /etc/vpn/vpns, vpn-only or bypass
 vpn apply --dry-run          # show what `vpn apply` would do, change nothing
@@ -368,6 +369,17 @@ systemctl status vpn-firewall vpn-dns       # the two services
 journalctl -u vpn-dns -b                    # private DNS server log
 ```
 
+### 6.10 Rename a VPN
+
+```bash
+vpn rename "Germany VPN" "Deutsch VPN"
+vpn                    # check
+```
+
+It renames the VPN in NetworkManager (so the GNOME menu and the top bar) and in `/etc/vpn/vpns` together. Nothing else changes: it stays the main VPN if it was, the kill switch works the same, and its interface (`germany-vpn`) and file (`/etc/wireguard/germany-vpn.conf`) keep their old names, which you never need to type.
+
+By hand, change **both** before running `vpn apply`: the `[name]` line in `/etc/vpn/vpns` and `nmcli connection modify id "<old>" connection.id "<new>"`. If only one is changed, `vpn apply` sees two different VPNs and imports a second copy.
+
 ---
 
 ## 7. Emergencies
@@ -442,6 +454,8 @@ If the removed domain is still listed, the resolver kept it from before (11.12).
 
 ### 8.9 `vpn apply` fails
 It checks everything before changing anything. If the firewall rules wouldn't load, it says so and keeps the old ones. Read the message: usually a bad line in `/etc/vpn/vpn-only` or `/etc/vpn/vpns`. Use `vpn apply --dry-run` to see what it would generate.
+
+If the log (`journalctl -u vpn-dns -b`) says **"Start request repeated too quickly"**: systemd refuses to start a service more than 5 times in 10 seconds. Older versions of `vpn` started vpn-dns twice per command, so three commands in a row could hit that. Fix: `sudo systemctl reset-failed vpn-dns && vpn apply`.
 
 ### 8.10 A service fails after copying files around
 Copying a file with `mv` keeps its old SELinux label, and system services can then not read it ("Permission denied" even as root). Use `sudo install` (as the installer does), or fix the labels: `sudo restorecon -Rv /etc/vpn /etc/wireguard`. See 11.2.

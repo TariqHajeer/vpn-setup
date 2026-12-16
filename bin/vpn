@@ -476,8 +476,12 @@ def install_files(rules, dnsmasq, resolved, vpn_links=()):
         os.remove(backup)
     os.replace(GEN_DNSMASQ + ".tmp", GEN_DNSMASQ)
 
+    # systemd refuses a 6th start of vpn-dns within 10 seconds, which a few `vpn` commands
+    # in a row used to reach. Clear that count, and start vpn-dns only once per run: the
+    # firewall restart already restarts it (PartOf=), so `start` only acts if it was down.
+    run(["systemctl", "reset-failed", "vpn-dns.service"], check=False)
     run(["systemctl", "restart", "vpn-firewall.service"])   # reloads the rules (and vpn-dns with it)
-    run(["systemctl", "restart", "vpn-dns.service"])
+    run(["systemctl", "start", "vpn-dns.service"])
     # Point DNS for the VPN-only domains at vpn-dns only if it starts and stays up;
     # otherwise those lookups would go to a dead server.
     time.sleep(1)
@@ -672,11 +676,16 @@ def cmd_replace(args):
     write_vpns_lines(lines)
     print(f"{v.name}: new WireGuard file stored as {dest}.\n")
 
-    cmd_apply(argparse.Namespace(dry_run=False))
-    if was_main:
-        cmd_use(argparse.Namespace(name=v.name))
-    elif was_up:
-        run(["nmcli", "connection", "up", "id", v.name], check=False)
+    try:
+        cmd_apply(argparse.Namespace(dry_run=False))
+    finally:
+        # Even if a later step of `vpn apply` failed, the new connection is imported by
+        # now: make it the main VPN again (or bring it back up) before reporting the error.
+        if v.name in nm_wireguard():
+            if was_main:
+                cmd_use(argparse.Namespace(name=v.name))
+            elif was_up:
+                run(["nmcli", "connection", "up", "id", v.name], check=False)
 
     print(f"\nCheck it works (`vpn`, and a site or two). Then:")
     if backup:
@@ -730,6 +739,43 @@ def cmd_remove(args):
         print("No internet VPN is up now: plain internet. "
               + ("The kill switch is ON, so VPN-only sites are blocked until you run\n"
                  '`vpn use "<name>"` or `vpn killswitch off`.' if killswitch_on() else ""))
+
+
+def cmd_rename(args):
+    """Rename a VPN in the vpns file and in NetworkManager together, so they never disagree.
+    Its interface and file names stay as they are; nothing else changes."""
+    become_root()
+    new = args.new
+    check_vpn_name(new)
+    vpns = load_vpns()
+    v = find_vpn(vpns, args.old)
+    old = v.name
+    if new == old:
+        die(f'"{old}" already has that name')
+    for o in vpns:
+        if o is not v and o.name.lower() == new.lower():
+            die(f'there is already a VPN called "{o.name}"')
+    nm = nm_wireguard()
+    for n in nm:
+        if n != old and n.lower() == new.lower():
+            die(f'NetworkManager already has a WireGuard connection called "{n}". '
+                f'Pick another name, or remove that one first: vpn remove "{n}"')
+    lines = read_vpns_lines()
+    span = section_span(lines, old)
+    if not span:
+        die(f'can\'t find the line "[{old}]" in {VPNS_FILE}; fix its spelling there first')
+
+    if old in nm:
+        run(["nmcli", "connection", "modify", "id", old, "connection.id", new])
+    lines[span[0]] = f"[{new}]"
+    try:
+        write_vpns_lines(lines)
+    except OSError as e:
+        if old in nm:
+            run(["nmcli", "connection", "modify", "id", new, "connection.id", old], check=False)
+        die(f"couldn't write {VPNS_FILE} ({e.strerror}); nothing was renamed")
+    print(f'Renamed "{old}" to "{new}" in NetworkManager, the GNOME menu and {VPNS_FILE}.')
+    print("Everything else stays as it was (main VPN, starts at boot, kill switch). Check with: vpn")
 
 
 def cmd_killswitch(args):
@@ -803,6 +849,9 @@ def main():
     rep = sub.add_parser("replace", help="give a VPN a new WireGuard file, keeping its name and type")
     rep.add_argument("name", help="the VPN's name")
     rep.add_argument("file", help="the new WireGuard .conf file")
+    ren = sub.add_parser("rename", help="rename a VPN everywhere (GNOME menu, top bar, settings)")
+    ren.add_argument("old", help='its current name, e.g. "Germany VPN"')
+    ren.add_argument("new", help='the new name, e.g. "Deutsch VPN"')
     rem = sub.add_parser("remove", help="remove a VPN: NetworkManager, GNOME menu, settings and its file")
     rem.add_argument("name", help="the VPN's name")
     rem.add_argument("--keep-file", action="store_true", help="don't delete its file in /etc/wireguard")
@@ -814,7 +863,8 @@ def main():
     args = parser.parse_args()
 
     commands = {"status": cmd_status, "use": cmd_use, "main": cmd_use, "off": cmd_off,
-                "add": cmd_add, "replace": cmd_replace, "remove": cmd_remove,
+                "add": cmd_add, "replace": cmd_replace, "rename": cmd_rename,
+                "remove": cmd_remove,
                 "killswitch": cmd_killswitch, "apply": cmd_apply}
     if args.command == "help":
         parser.print_help()

@@ -32,6 +32,7 @@ vpn                            # status
 vpn use "Dubai VPN"            # make it the main VPN (up now, and at boot)
 vpn add "USA VPN" ~/Downloads/US-FREE-12.conf   # add a VPN from a WireGuard file
 vpn replace "USA VPN" ~/Downloads/new.conf      # give it a new WireGuard file
+vpn rename "USA VPN" "US VPN"   # rename it everywhere (GNOME menu, top bar)
 vpn remove "USA VPN"           # remove it everywhere (GNOME menu included)
 vpn off                        # plain internet
 vpn killswitch off | on        # emergency switch
