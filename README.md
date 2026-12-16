@@ -20,18 +20,19 @@ NetworkManager, nftables and dnsmasq. Built around one command: `vpn`.
 
 ```bash
 git clone <this repo> ~/vpn-setup
-sudo install -m 600 ~/Downloads/<your-wireguard>.conf /etc/wireguard/
 cd ~/vpn-setup && ./install.sh
-sudo nano /etc/vpn/vpns        # list your VPNs
-vpn apply
-vpn use "<your internet VPN>"
+vpn add "<name>" ~/Downloads/<your-wireguard>.conf   # once per VPN; --company for a company VPN
+vpn use "<name>"
 ```
 
 Then log out and back in once. Day to day:
 
 ```bash
 vpn                            # status
-vpn use "Dubai VPN"            # switch VPN
+vpn use "Dubai VPN"            # make it the main VPN (up now, and at boot)
+vpn add "USA VPN" ~/Downloads/US-FREE-12.conf   # add a VPN from a WireGuard file
+vpn replace "USA VPN" ~/Downloads/new.conf      # give it a new WireGuard file
+vpn remove "USA VPN"           # remove it everywhere (GNOME menu included)
 vpn off                        # plain internet
 vpn killswitch off | on        # emergency switch
 sudo nano /etc/vpn/vpn-only    # sites/apps that must use a VPN  → then: vpn apply

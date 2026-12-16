@@ -22,7 +22,8 @@ file = /etc/wireguard/work.conf
 type = company
 autostart = yes
 
-# Another server: get its WireGuard file, store it in /etc/wireguard, then uncomment,
+# Another server: easiest is  vpn add "USA VPN" ~/Downloads/US-FREE-12.conf
+# (it writes the section for you). By hand: store the file in /etc/wireguard, uncomment,
 # run `vpn apply`, and switch with  vpn use "USA VPN".
 # [USA VPN]
 # file = /etc/wireguard/US-FREE-12.conf
